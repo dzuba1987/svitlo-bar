@@ -43,7 +43,7 @@ struct DaySchedule {
 }
 
 struct Schedule {
-    let queue: String
+    let queue: String?  // nil — ВОЕ не відносить адресу до жодної черги
     let days: [DaySchedule]
     let messages: [String]
     let fetched: Date
@@ -181,7 +181,12 @@ enum Store {
         get {
             if let data = defaults.data(forKey: placesKey),
                let list = try? JSONDecoder().decode([Place].self, from: data) {
-                return list
+                // До 1.13 адреса без черги зберігалась як черга «?»
+                return list.map { place in
+                    var place = place
+                    if place.queue == "?" { place.queue = nil }
+                    return place
+                }
             }
             return legacyPlace().map { [$0] } ?? []
         }
@@ -597,7 +602,7 @@ final class VOEClient: NSObject, WKNavigationDelegate {
         guard let tables = obj["tables"] as? [[String: Any]], let table = tables.first else {
             throw AppError("У відповіді немає таблиці графіка")
         }
-        let queue = table["listnum"] as? String ?? "?"
+        let queue = table["listnum"] as? String
         var messages: [String] = []
         if let message = table["message"] as? String, !message.isEmpty { messages.append(message) }
         if let reserve = table["reserve"] as? String, !reserve.isEmpty { messages.append(reserve) }
@@ -2056,7 +2061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let state = computeState(schedule) else {
             setAnimating(false)
-            setTitle("⚡︎ \(schedule.queue)")
+            setTitle(schedule.queue.map { "⚡︎ \($0)" } ?? "⚡︎")
             return
         }
         let warningMinutes = 15
@@ -2304,7 +2309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let today = todayString()
         for place in others {
             let placeSchedule = otherSchedules[place.id]
-            var status = place.queue == nil ? "не налаштовано" : "оновлюю…"
+            var status = place.isConfigured ? "оновлюю…" : "не налаштовано"
             if let placeSchedule {
                 if let state = computeState(placeSchedule) {
                     let base = state.offNow ? "🔌 світла немає" : "⚡️ світло є"
@@ -2315,7 +2320,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let item = NSMenuItem(title: "\(place.name): \(status)", action: nil, keyEquivalent: "")
             let submenu = NSMenu()
-            let details = [place.displayAddress ?? place.region.operatorName, place.queue.map { "черга \($0)" }]
+            let details: [String?] = [place.displayAddress ?? place.region.operatorName,
+                           place.queue.map { "черга \($0)" } ?? (place.voeAddress == nil ? nil : "без черги")]
             submenu.addItem(disabled(details.compactMap { $0 }.joined(separator: " • ")))
             for day in placeSchedule?.days ?? [] {
                 submenu.addItem(.separator())
@@ -2649,7 +2655,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     updated.queue = schedule.queue
                     updated.manualQueue = false
                     updated.addressLabel = config.shortLabel
-                    self.commit(updated, status: "Готово: \(updated.name) — черга \(schedule.queue), \(config.shortLabel)")
+                    let queueText = schedule.queue.map { "черга \($0)" } ?? "ВОЕ не відносить адресу до черги"
+                    self.commit(updated, status: "Готово: \(updated.name) — \(queueText), \(config.shortLabel)")
                 case .failure(let error):
                     self.settingsController?.setStatus(error.localizedDescription, isError: true)
                 }
@@ -2657,7 +2664,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // Графіки решти місць (не того, що в рядку меню). VOE тут не чіпаємо — лише агрегатори й дзеркало
     @objc private func toggleExtraBar(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         var extras = Store.extraBarPlaceIds
@@ -2671,9 +2677,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
+    // Графіки решти місць (не того, що в рядку меню): агрегатори й дзеркало.
+    // VOE питаємо лише для адреси без черги — іншого джерела для неї немає.
     private func refreshOthers() {
         for place in Store.otherPlaces {
-            guard let queue = place.queue else { continue }
+            guard let queue = place.queue else {
+                if place.regionId == "vinnytsia", !place.manualQueue, let config = place.voeAddress {
+                    client.fetchSchedule(config: config) { [weak self] result in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            guard case .success(let schedule) = result else {
+                                if case .failure(let error) = result {
+                                    debugLog("refresh failed (VOE, \(place.name)): \(error.localizedDescription)")
+                                }
+                                return
+                            }
+                            debugLog("refresh ok (VOE): \(place.name) черга \(schedule.queue ?? "-") \(schedule.days.map(\.date))")
+                            if schedule.queue != nil, var updated = Store.places.first(where: { $0.id == place.id }) {
+                                updated.queue = schedule.queue
+                                Store.upsert(updated)
+                            }
+                            self.otherSchedules[place.id] = schedule
+                            self.updateTitle()
+                            self.rebuildMenu()
+                        }
+                    }
+                }
+                continue
+            }
             Task { @MainActor [weak self] in
                 do {
                     let result = try await ScheduleService.schedule(for: place.region, queue: queue)
