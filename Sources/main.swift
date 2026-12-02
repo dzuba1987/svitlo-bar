@@ -1186,15 +1186,13 @@ final class SettingsWindowController: NSWindowController {
             return
         }
         nameField.stringValue = place.name
-        var city = "", street = "", house = ""
-        if place.regionId == "vinnytsia", let address = place.voeAddress {
-            city = address.cityLabel.components(separatedBy: " (").first?.replacingOccurrences(of: "м.", with: "")
-                .trimmingCharacters(in: .whitespaces) ?? ""
-            street = address.streetLabel
-            house = address.houseLabel
-        }
+        let address = place.regionId == "vinnytsia" ? place.voeAddress : nil
         prefill(region: place.region, queue: place.queue, manual: place.manualQueue || !place.region.hasAddressLookup,
-                city: city, street: street, house: house)
+                city: address?.cityLabel ?? "", street: address?.streetLabel ?? "", house: address?.houseLabel ?? "")
+        // Збережена адреса вже обрана зі списку — без цього зміна вулиці вимагала б заново обирати місто
+        cityRef = address?.cityId
+        streetRef = address?.streetId
+        houseRef = address?.houseId
     }
 
     @objc private func challengeTapped() {
