@@ -154,6 +154,7 @@ struct Place: Codable, Equatable {
     var manualQueue: Bool
     var addressLabel: String?
     var voeAddress: AddressConfig?
+    var gridURL: String? = nil  // датчик мережі (JSON із фактом), необов'язково
 
     var region: Region { Region.find(regionId) }
     var isConfigured: Bool { queue != nil || voeAddress != nil }
@@ -627,6 +628,31 @@ final class VOEClient: NSObject, WKNavigationDelegate {
     }
 }
 
+// MARK: - Датчик мережі: що було насправді (напр. інвертор через домашній сервер)
+// GET <url> → {"date": "2026-12-08", "at": "13:20", "live": true, "slots": ["on", "off", null, …]}
+// slots — 48 півгодин доби: "on" світло було, "off" не було, null — невідомо чи ще не настало.
+
+struct GridFact {
+    let date: String
+    let at: String
+    let live: Bool?
+    let slots: [Bool?]
+
+    static func fetch(_ url: URL) async throws -> GridFact {
+        guard let obj = try await Net.json(url) as? [String: Any], let date = obj["date"] as? String else {
+            throw AppError("Датчик мережі: невалідна відповідь")
+        }
+        let slots = (obj["slots"] as? [Any] ?? []).map { ($0 as? String).map { $0 == "on" } }
+        return GridFact(date: date, at: obj["at"] as? String ?? "", live: obj["live"] as? Bool, slots: slots)
+    }
+
+    // Розбіжність факту з графіком для півгодини: колір факту й чи це «не за графіком»
+    static func resolve(plan: PowerLevel, real: Bool?) -> (level: PowerLevel, mismatch: Bool) {
+        guard let real else { return (plan, false) }
+        return real ? (.on, plan == .off) : (.off, plan == .on)
+    }
+}
+
 // MARK: - Спільне для агрегаторів
 
 enum Net {
@@ -1003,6 +1029,7 @@ final class SettingsWindowController: NSWindowController {
         let cityRef: String?
         let streetRef: String?
         let houseRef: String?
+        let gridURL: String?
     }
 
     private static let autoQueueTitle = "Визначити за адресою"
@@ -1019,6 +1046,7 @@ final class SettingsWindowController: NSWindowController {
     private let cityField = NSComboBox()
     private let streetField = NSComboBox()
     private let houseField = NSComboBox()
+    private let gridField = NSTextField()
     // id обраних підказок (YASNO — число, VOE — рядок); скидаються, коли текст змінюють руками
     private var cityRef: String?
     private var streetRef: String?
@@ -1047,7 +1075,7 @@ final class SettingsWindowController: NSWindowController {
     var onBlinkChange: (() -> Void)?
 
     convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 505),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 540),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "SvitloBar — налаштування"
         self.init(window: window)
@@ -1092,6 +1120,8 @@ final class SettingsWindowController: NSWindowController {
         cityField.placeholderString = "Дніпро"
         streetField.placeholderString = "Соборна"
         houseField.placeholderString = "1"
+        gridField.placeholderString = "http://192.168.0.10:8088/grid.json — необов'язково"
+        gridField.toolTip = "Адреса JSON із фактичним станом мережі (напр. з інвертора). Формат — у README."
         cityRow = row("Місто", cityField)
         addressRows = [cityRow, row("Вулиця", streetField), row("Будинок", houseField)]
 
@@ -1139,7 +1169,7 @@ final class SettingsWindowController: NSWindowController {
         separator.widthAnchor.constraint(equalToConstant: 410).isActive = true
         let stack = NSStackView(views: [row("Місце", placeControls), row("Назва", nameField), separator,
                                         row("Область", regionPopup), row("Черга", queuePopup)]
-                                + addressRows + [hint, lookupButton, challengeButton, buttonRow, statusLabel, blinkCheckbox,
+                                + addressRows + [hint, lookupButton, challengeButton, row("Датчик", gridField), buttonRow, statusLabel, blinkCheckbox,
                                            row("Мініграфік", sparkPopup), menuBarHint])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1184,6 +1214,7 @@ final class SettingsWindowController: NSWindowController {
     @objc private func placeChanged() {
         setStatus("", isError: false)
         deleteButton.isEnabled = selectedPlace != nil && places.count > 1
+        gridField.stringValue = selectedPlace?.gridURL ?? ""
         guard let place = selectedPlace else {
             let taken = Set(places.map(\.name))
             nameField.stringValue = ["Дім", "Офіс", "Дача", "Батьки"].first { !taken.contains($0) } ?? "Місце \(places.count + 1)"
@@ -1322,9 +1353,15 @@ final class SettingsWindowController: NSWindowController {
             }
         }
         let name = nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        let grid = gridField.stringValue.trimmingCharacters(in: .whitespaces)
+        if !grid.isEmpty, URL(string: grid)?.host == nil {
+            setStatus("Адреса датчика має бути повним посиланням: http://…", isError: true)
+            return
+        }
         onSave?(Submission(placeId: selectedPlace?.id, name: name.isEmpty ? "Місце" : name, region: region,
                            queue: selectedQueue, city: city, street: street, house: house,
-                           cityRef: cityRef, streetRef: streetRef, houseRef: houseRef))
+                           cityRef: cityRef, streetRef: streetRef, houseRef: houseRef,
+                           gridURL: grid.isEmpty ? nil : grid))
     }
 }
 
@@ -1536,13 +1573,15 @@ final class DotView: NSView {
 // Смуга на 24 години (48 півгодин) з рискою «зараз»
 final class TimelineBarView: NSView {
     private let slots: [Int]
+    private let fact: [Bool?]     // факт з датчика мережі; порожній — немає
     private let nowMinutes: Int?  // nil — день не сьогоднішній
     private let barTop: CGFloat = 4
     private let barHeight: CGFloat = 18
     private var hoverX: CGFloat?  // позиція мишки над смугою — показуємо час під курсором
 
-    init(slots: [Int], nowMinutes: Int?) {
+    init(slots: [Int], nowMinutes: Int?, fact: [Bool?] = []) {
         self.slots = slots
+        self.fact = fact
         self.nowMinutes = nowMinutes
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -1590,7 +1629,8 @@ final class TimelineBarView: NSView {
         guard let range = ScheduleMath.intervals(Array(slots.prefix(slotsPerDay)))
             .first(where: { minute >= $0.start && minute < $0.end }) else { return "\(time) · \(level.label)" }
         let fmt = { (m: Int) in m >= 1440 ? "24:00" : String(format: "%02d:%02d", m / 60, m % 60) }
-        return "\(time) · \(level.label) \(fmt(range.start))–\(fmt(range.end))"
+        let real = slot < fact.count ? fact[slot].map { $0 ? " · факт: є" : " · факт: немає" } ?? "" : ""
+        return "\(time) · \(level.label) \(fmt(range.start))–\(fmt(range.end))\(real)"
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1602,10 +1642,28 @@ final class TimelineBarView: NSView {
             let hour = slot / 2, half = slot % 2
             let rect = NSRect(x: CGFloat(hour) * (hourWidth + gap) + CGFloat(half) * hourWidth / 2,
                               y: barTop, width: hourWidth / 2, height: barHeight)
-            var color = PowerLevel(level: value).color
-            if let now = nowMinutes, (slot + 1) * slotMinutes <= now { color = color.withAlphaComponent(0.35) }
-            color.setFill()
+            // Колір — що було насправді; штриховка кольором графіка — де факт із ним розійшовся
+            let plan = PowerLevel(level: value)
+            let real = GridFact.resolve(plan: plan, real: slot < fact.count ? fact[slot] : nil)
+            let past = nowMinutes.map { (slot + 1) * slotMinutes <= $0 } ?? false
+            real.level.color.withAlphaComponent(past ? 0.35 : 1).setFill()
             NSBezierPath(rect: rect).fill()
+            if real.mismatch {
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: rect).addClip()
+                plan.color.withAlphaComponent(past ? 0.75 : 1).setStroke()
+                let stripes = NSBezierPath()
+                stripes.lineWidth = 1.5
+                let step: CGFloat = 4
+                var x = ((rect.minX - rect.height) / step).rounded(.down) * step
+                while x < rect.maxX {
+                    stripes.move(to: NSPoint(x: x, y: rect.minY))
+                    stripes.line(to: NSPoint(x: x + rect.height, y: rect.maxY))
+                    x += step
+                }
+                stripes.stroke()
+                NSGraphicsContext.restoreGraphicsState()
+            }
         }
         if let now = nowMinutes {
             let x = min(max(CGFloat(now) / 1440 * width, 1), width - 1)
@@ -1812,6 +1870,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updateTimer: Timer?
     private var availableUpdate: Updater.Release?
     private var otherSchedules: [String: Schedule] = [:]
+    private var otherVOEFailed: Set<String> = []  // місця без черги, яким ВОЕ не віддав графік
+    private var gridFact: GridFact?   // факт для головного місця
+    private var gridError: String?
     private var isUpdating = false
 
     // Повторне відкриття з Finder/Launchpad: у застосунку рядка меню немає вікна, тож показуємо налаштування
@@ -1830,6 +1891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         titleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.updateTitle()
+            self?.refreshGrid()  // датчик поруч і дешевий — «чи є світло зараз» не має відставати на 5 хв
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -1856,6 +1918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Без відомої черги у Вінниці спершу питаємо VOE за адресою — він її визначає.
     @objc func refresh() {
         refreshOthers()
+        refreshGrid()
         guard Store.isConfigured else { return }
         let region = Store.region
         if ProcessInfo.processInfo.environment["SVITLOBAR_FORCE_MIRROR"] == "1" {
@@ -1880,6 +1943,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    // Факт з датчика мережі головного місця (якщо в налаштуваннях вказано його адресу)
+    private func refreshGrid() {
+        guard let text = Store.activePlace?.gridURL, let url = URL(string: text) else {
+            gridFact = nil
+            gridError = nil
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                let fact = try await GridFact.fetch(url)
+                guard let self, Store.activePlace?.gridURL == text else { return }
+                let changed = self.gridFact?.live != fact.live || self.gridError != nil
+                self.gridFact = fact
+                self.gridError = nil
+                if changed { debugLog("grid: live=\(fact.live.map { "\($0)" } ?? "?") at \(fact.at)") }
+            } catch {
+                guard let self else { return }
+                if self.gridError == nil { debugLog("grid failed: \(error.localizedDescription)") }
+                self.gridFact = nil
+                self.gridError = error.localizedDescription
+            }
+            self?.updateTitle()
+            self?.rebuildMenu()
+        }
+    }
+
+    private var todayFact: GridFact? {
+        gridFact?.date == todayString() ? gridFact : nil
+    }
+
+    // Факт просто зараз суперечить графіку: true — світло є попри відключення, false — немає поза графіком
+    private func liveMismatch(plan: PowerLevel) -> Bool? {
+        guard let live = todayFact?.live else { return nil }
+        if live && plan == .off { return true }
+        if !live && plan == .on { return false }
+        return nil
     }
 
     private func fallbackToMirror(primaryError: String) {
@@ -1944,6 +2045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Поточний стан + момент наступної зміни (світло ↔ відключення), з переходом через північ
     private struct PowerState {
         let offNow: Bool
+        let level: PowerLevel
         let transition: Date?
     }
 
@@ -1968,7 +2070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if index < slots.count {
             transition = calendar.startOfDay(for: now).addingTimeInterval(TimeInterval(index * slotMinutes * 60))
         }
-        return PowerState(offNow: offNow, transition: transition)
+        return PowerState(offNow: offNow, level: PowerLevel(level: slots[slot]), transition: transition)
     }
 
     // Міні-смуга дня для рядка меню: 24 стовпчики, висота й колір за станом, рамка — поточна година
@@ -1976,7 +2078,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func sparkWindow(_ schedule: Schedule) -> (slots: [Int], startHour: Int)? {
         let hours = Store.sparkHours
         guard hours > 0, let todayIndex = schedule.days.firstIndex(where: { $0.date == todayString() }) else { return nil }
-        let today = Array(schedule.days[todayIndex].slots.prefix(slotsPerDay))
+        var today = Array(schedule.days[todayIndex].slots.prefix(slotsPerDay))
+        // Де датчик мережі знає факт — мініграфік показує його, а не план
+        for (slot, real) in (todayFact?.slots ?? []).prefix(today.count).enumerated() {
+            if let real { today[slot] = real ? 0 : 4 }
+        }
         if hours >= 24 { return (today, 0) }
         let tomorrow = schedule.days.indices.contains(todayIndex + 1)
             ? Array(schedule.days[todayIndex + 1].slots.prefix(slotsPerDay)) : []
@@ -2062,6 +2168,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let state = computeState(schedule) else {
             setAnimating(false)
             setTitle(schedule.queue.map { "⚡︎ \($0)" } ?? "⚡︎")
+            return
+        }
+        if let mismatch = liveMismatch(plan: state.level) {
+            // Датчик мережі знає краще за графік, чи є світло просто зараз
+            setAnimating(false)
+            setTitle(mismatch ? " ⚡️ поза графіком" : " 🔌 поза графіком")
             return
         }
         let warningMinutes = 15
@@ -2161,12 +2273,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let next: (at: Int, level: PowerLevel)? = index < slots.count
             ? (index * slotMinutes, PowerLevel(level: slots[index])) : nil
 
+        let mismatch = liveMismatch(plan: current)
         let title: String
         var subtitle: String
-        switch current {
-        case .off: title = "Світла немає"
-        case .maybe: title = "Можливе відключення"
-        case .on: title = "Світло є"
+        switch (current, mismatch) {
+        case (_, true?): title = "Світло є поза графіком"
+        case (_, false?): title = "Світла немає поза графіком"
+        case (.off, _): title = "Світла немає"
+        case (.maybe, _): title = "Можливе відключення"
+        case (.on, _): title = "Світло є"
         }
         if let next {
             let wait = ScheduleMath.duration(minutes: next.at - minute)
@@ -2178,10 +2293,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case (.maybe, .off): subtitle = "Точне відключення \(when) · через \(wait)"
             default: subtitle = "До \(when) · ще \(wait)"
             }
+            if mismatch != nil { subtitle = "За графіком " + subtitle.prefix(1).lowercased() + subtitle.dropFirst() }
         } else {
             subtitle = current == .on ? "Відключень за графіком більше немає" : "До кінця опублікованого графіка"
         }
-        let header = hStack([DotView(color: current.color, size: 11),
+        let dotColor = mismatch.map { ($0 ? PowerLevel.on : PowerLevel.off).color } ?? current.color
+        let header = hStack([DotView(color: dotColor, size: 11),
                              label(title, size: 15, weight: .bold)], spacing: 7)
         return menuView(vStack([header, label(subtitle, size: 12, color: .secondaryLabelColor, mono: true)], spacing: 3),
                         top: 8, bottom: 8)
@@ -2191,20 +2308,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func dayView(_ day: DaySchedule, isToday: Bool) -> NSView {
         let now = isToday ? nowMinutes() : nil
         let header = label(isToday ? "Сьогодні, \(day.label)" : day.label, size: 13, weight: .semibold)
-        let bar = TimelineBarView(slots: day.slots, nowMinutes: now)
+        let fact = isToday ? todayFact?.slots ?? [] : []
+        let bar = TimelineBarView(slots: day.slots, nowMinutes: now, fact: fact)
         var views: [NSView] = [header, totalsRow(day.slots), bar]
+        let differs = day.slots.prefix(slotsPerDay).enumerated().contains { slot, value in
+            GridFact.resolve(plan: PowerLevel(level: value), real: slot < fact.count ? fact[slot] : nil).mismatch
+        }
+        if differs {
+            views.append(label("Штриховка: за датчиком мережі було не за графіком", size: 10.5, color: .secondaryLabelColor))
+        }
 
         if isToday, let now {
             var rows: [NSView] = []
             for interval in ScheduleMath.intervals(day.slots) {
                 let past = interval.end <= now
                 let isCurrent = interval.start <= now && now < interval.end
-                let tagText = isCurrent ? "\(interval.level.label) · зараз" : (past ? "минуло" : interval.level.label)
+                var tagText = isCurrent ? "\(interval.level.label) · зараз" : (past ? "минуло" : interval.level.label)
+                var tagColor = isCurrent ? interval.level.color : NSColor.secondaryLabelColor
+                // Скільки з цього відрізка факт розійшовся з графіком
+                let known = ((interval.start / slotMinutes)..<(interval.end / slotMinutes))
+                    .compactMap { $0 < fact.count ? fact[$0] : nil }
+                let against = known.filter { $0 == (interval.level == .off) }.count
+                if isCurrent, let mismatch = liveMismatch(plan: interval.level) {
+                    tagText = mismatch ? "зараз світло є" : "зараз світла немає"
+                    tagColor = (mismatch ? PowerLevel.on : PowerLevel.off).color
+                } else if past, interval.level != .maybe, against > 0 {
+                    tagText += (interval.level == .off ? " · було " : " · не було ") + ScheduleMath.hoursText(slots: against)
+                }
                 let endText = interval.end == 1440 ? "24:00" : hhmm(interval.end)
                 let time = label("\(hhmm(interval.start))–\(endText)",
                                  size: 12.5, weight: isCurrent ? .semibold : .regular, mono: true)
-                let tag = label(tagText, size: 12, weight: isCurrent ? .semibold : .regular,
-                                color: isCurrent ? interval.level.color : .secondaryLabelColor)
+                let tag = label(tagText, size: 12, weight: isCurrent ? .semibold : .regular, color: tagColor)
+                tag.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 let length = label(ScheduleMath.hoursText(slots: (interval.end - interval.start) / slotMinutes), size: 11.5,
                                    color: .secondaryLabelColor, mono: true)
                 let spacer = NSView()
@@ -2271,6 +2406,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        if Store.activePlace?.gridURL != nil {
+            if let fact = todayFact, let live = fact.live {
+                menu.addItem(disabled("Датчик мережі: \(live ? "світло є" : "світла немає") · о \(fact.at)"))
+            } else {
+                menu.addItem(disabled("Датчик мережі недоступний" + (gridError.map { " — \($0)" } ?? "")))
+            }
+        }
+
         addOtherPlaces(to: menu)
 
         menu.addItem(.separator())
@@ -2310,6 +2453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for place in others {
             let placeSchedule = otherSchedules[place.id]
             var status = place.isConfigured ? "оновлюю…" : "не налаштовано"
+            if otherVOEFailed.contains(place.id) { status = "сайт ВОЕ не відповів" }
             if let placeSchedule {
                 if let state = computeState(placeSchedule) {
                     let base = state.offNow ? "🔌 світла немає" : "⚡️ світло є"
@@ -2491,6 +2635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                      manualQueue: false, addressLabel: nil, voeAddress: nil)
         place.name = submission.name
         place.regionId = submission.region.id
+        place.gridURL = submission.gridURL
 
         if let queue = submission.queue {
             place.queue = queue
@@ -2690,8 +2835,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 if case .failure(let error) = result {
                                     debugLog("refresh failed (VOE, \(place.name)): \(error.localizedDescription)")
                                 }
+                                self.otherVOEFailed.insert(place.id)
+                                self.rebuildMenu()
                                 return
                             }
+                            self.otherVOEFailed.remove(place.id)
                             debugLog("refresh ok (VOE): \(place.name) черга \(schedule.queue ?? "-") \(schedule.days.map(\.date))")
                             if schedule.queue != nil, var updated = Store.places.first(where: { $0.id == place.id }) {
                                 updated.queue = schedule.queue
