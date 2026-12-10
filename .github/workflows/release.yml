@@ -6,6 +6,7 @@ on:
     paths-ignore:
       - 'README.md'
       - '.gitignore'
+      - 'CLAUDE.md'
   workflow_dispatch:
 
 permissions:
